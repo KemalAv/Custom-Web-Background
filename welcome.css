@@ -24,7 +24,7 @@ body {
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
-  background-image: url("icons/background.png");
+  background-image: none;
   z-index: -2;
   transition: filter 0.2s ease;
   pointer-events: none;
@@ -1126,7 +1126,7 @@ input[type="color"]::-webkit-color-swatch {
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
-  background-image: url("icons/background.png");
+  background-image: none;
   z-index: 1;
   transition: filter 0.2s ease;
 }

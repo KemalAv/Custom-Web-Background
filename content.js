@@ -15,7 +15,7 @@
     ];
 
     let currentSettings = {};
-    let bgContainer, bgImage, bgVideo, bgOverlay, styleTag;
+    let bgContainer, bgImage, bgCanvas, bgVideo, bgOverlay, styleTag;
     let mutationObserver = null;
     let pendingHeavyLoad = false;
     let pendingLoadTimer = null;
@@ -29,6 +29,7 @@
     let currentBlobUrl = null;
     let lastRouteUrl = location.href;
     let hasAnimatedCurrentMedia = false;
+    let hasAnimatedInitialLoad = false;
     let evaluatedElements = new WeakSet();
     const originalTextColors = new WeakMap();
 
@@ -104,13 +105,13 @@
                     chrome.storage.local.get(['imageDataUrl'], (rawRes) => {
                         currentSettings.imageDataUrl = rawRes?.imageDataUrl || null;
                         if (!currentSettings.imageUrl && !currentSettings.imageDataUrl) {
-                            currentSettings.imageUrl = 'icons/background.png';
+                            currentSettings.imageUrl = currentSettings.imageName === 'Built-in background' ? 'icons/background.png' : '';
                         }
                         callback?.();
                     });
                 } else {
                     if (!isVideo && !hasBaked && !currentSettings.imageUrl) {
-                        currentSettings.imageUrl = 'icons/background.png';
+                        currentSettings.imageUrl = currentSettings.imageName === 'Built-in background' ? 'icons/background.png' : '';
                     }
                     callback?.();
                 }
@@ -135,6 +136,8 @@
         return true;
     }
 
+    let cachedDataUrl = '';
+
     function dataUrlToBlobUrl(dataUrl) {
         if (!dataUrl || !dataUrl.startsWith('data:')) return dataUrl;
         try {
@@ -154,6 +157,20 @@
             console.error("Blob conversion failed:", e);
             return dataUrl;
         }
+    }
+
+    function getBlobUrl(dataUrl) {
+        if (!dataUrl || !dataUrl.startsWith('data:')) return dataUrl;
+        if (cachedDataUrl === dataUrl && currentBlobUrl) {
+            return currentBlobUrl;
+        }
+        if (currentBlobUrl) {
+            URL.revokeObjectURL(currentBlobUrl);
+            currentBlobUrl = null;
+        }
+        cachedDataUrl = dataUrl;
+        currentBlobUrl = dataUrlToBlobUrl(dataUrl);
+        return currentBlobUrl;
     }
 
     function debounce(func, wait) {
@@ -259,6 +276,74 @@
     /**
      * Clean image blur without any zoom or scale transform.
      */
+    function renderCanvasBlur(imgEl, blurPx) {
+        if (!bgCanvas || !imgEl) return;
+        const blur = Math.max(0, Number(blurPx) || 0);
+        if (blur === 0) {
+            bgCanvas.style.display = 'none';
+            bgCanvas.style.opacity = '0';
+            bgImage.style.display = 'block';
+            bgImage.style.filter = 'none';
+            bgImage.style.webkitFilter = 'none';
+            return;
+        }
+
+        if (!imgEl.complete || !imgEl.naturalWidth) {
+            imgEl.onload = () => renderCanvasBlur(imgEl, blur);
+            return;
+        }
+
+        try {
+            const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+            const vw = Math.min(Math.round(window.innerWidth * dpr), 1920);
+            const vh = Math.min(Math.round(window.innerHeight * dpr), 1080);
+
+            if (bgCanvas.width !== vw || bgCanvas.height !== vh) {
+                bgCanvas.width = vw;
+                bgCanvas.height = vh;
+            }
+
+            const ctx = bgCanvas.getContext('2d', { alpha: false });
+            if (!ctx) return;
+
+            const scaleFactor = vw / Math.max(1, window.innerWidth);
+            const effectiveBlur = Math.round(blur * scaleFactor);
+            ctx.filter = effectiveBlur > 0 ? `blur(${effectiveBlur}px)` : 'none';
+
+            const imgW = imgEl.naturalWidth;
+            const imgH = imgEl.naturalHeight;
+            const imgRatio = imgW / imgH;
+            const canvasRatio = vw / vh;
+            let drawW, drawH, drawX, drawY;
+
+            if (imgRatio > canvasRatio) {
+                drawH = vh;
+                drawW = Math.round(vh * imgRatio);
+                drawX = Math.round((vw - drawW) / 2);
+                drawY = 0;
+            } else {
+                drawW = vw;
+                drawH = Math.round(vw / imgRatio);
+                drawX = 0;
+                drawY = Math.round((vh - drawH) / 2);
+            }
+
+            // 100% natural 1:1 framing without any zoom or scale transform
+            ctx.drawImage(imgEl, drawX, drawY, drawW, drawH);
+
+            bgCanvas.style.display = 'block';
+            bgCanvas.style.opacity = bgImage.style.opacity || '1';
+            bgImage.style.display = 'none';
+            bgImage.style.filter = 'none';
+            bgImage.style.webkitFilter = 'none';
+        } catch (e) {
+            bgCanvas.style.display = 'none';
+            bgImage.style.display = 'block';
+            bgImage.style.filter = blur > 0 ? `blur(${blur}px)` : 'none';
+            bgImage.style.webkitFilter = blur > 0 ? `blur(${blur}px)` : 'none';
+        }
+    }
+
     function applyImageBlur(el, blurPx) {
         if (!el) return;
         const blur = Math.max(0, Number(blurPx) || 0);
@@ -267,9 +352,14 @@
         el.style.width = '100%';
         el.style.height = '100%';
         el.style.objectFit = 'cover';
-        el.style.transform = blur > 0 ? 'scale(1.06) translateZ(0)' : 'translateZ(0)';
-        el.style.filter = blur > 0 ? `blur(${blur}px)` : 'none';
-        el.style.webkitFilter = blur > 0 ? `blur(${blur}px)` : 'none';
+        el.style.transform = 'translate3d(0, 0, 0)';
+
+        if (el === bgImage && bgCanvas && el.complete && el.naturalWidth) {
+            renderCanvasBlur(el, blur);
+        } else {
+            el.style.filter = blur > 0 ? `blur(${blur}px)` : 'none';
+            el.style.webkitFilter = blur > 0 ? `blur(${blur}px)` : 'none';
+        }
     }
 
     function initContainer() {
@@ -296,9 +386,22 @@
                 width: '100%', height: '100%',
                 objectFit: 'cover', opacity: 0,
                 transition: 'none',
-                transform: 'translateZ(0)',
+                transform: 'translate3d(0, 0, 0)',
                 backfaceVisibility: 'hidden',
-                willChange: 'transform, filter, opacity',
+                contain: 'strict',
+            });
+
+            bgCanvas = document.createElement('canvas');
+            Object.assign(bgCanvas.style, {
+                position: 'absolute', top: 0, left: 0,
+                width: '100%', height: '100%',
+                objectFit: 'cover', opacity: 0,
+                transition: 'none',
+                transform: 'translate3d(0, 0, 0)',
+                backfaceVisibility: 'hidden',
+                contain: 'strict',
+                display: 'none',
+                zIndex: 1,
             });
 
             bgVideo = document.createElement('iframe');
@@ -331,7 +434,7 @@
             bgImage.style.zIndex = 1;
             bgVideo.style.zIndex = 1;
 
-            bgContainer.append(bgImage, bgVideo, bgOverlay);
+            bgContainer.append(bgImage, bgCanvas, bgVideo, bgOverlay);
         }
 
         if (!root.contains(bgContainer)) {
@@ -397,6 +500,12 @@
         if (bgContainer) {
             if (clearMedia) {
                 bgContainer.style.opacity = '0';
+                if (bgCanvas) {
+                    bgCanvas.style.opacity = '0';
+                    bgCanvas.style.display = 'none';
+                    const ctx = bgCanvas.getContext('2d');
+                    if (ctx) ctx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+                }
                 if (bgImage) { bgImage.src = ''; bgImage.style.opacity = '0'; }
                 if (bgVideo) { bgVideo.removeAttribute('src'); bgVideo.style.opacity = '0'; }
                 lastLoadedSrc = '';
@@ -405,6 +514,7 @@
                 lastLoadedName = '';
                 lastLoadedLength = 0;
                 hasAnimatedCurrentMedia = false;
+                cachedDataUrl = '';
                 if (currentBlobUrl) {
                     URL.revokeObjectURL(currentBlobUrl);
                     currentBlobUrl = null;
@@ -674,7 +784,7 @@
         const blurVal = Number(currentSettings.blurIntensity ?? 0);
         const dimVal = Number(currentSettings.dimLevel ?? 0.75);
 
-        const useFrostedBackdrop = !isVideoMedia && blurVal < 4 && dimVal < 0.70;
+        const useFrostedBackdrop = !isVideoMedia && dimVal < 0.70;
         const backdropRule = useFrostedBackdrop
             ? '-webkit-backdrop-filter: blur(4px);\n                backdrop-filter: blur(4px);'
             : '';
@@ -747,35 +857,37 @@
             @media (prefers-reduced-motion: no-preference) {
                 ${currentSettings.animationsEnabled ? `
                 button, [role="button"] { 
-                    transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.15), box-shadow 0.22s ease !important; 
+                    transition: scale 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.15), box-shadow 0.22s ease !important; 
+                    transform-origin: center center !important;
                 }
                 button:hover, [role="button"]:hover { 
-                    transform: translateY(-2px) scale(1.03) !important; 
+                    scale: 1.03 !important; 
                     box-shadow: 0 6px 16px rgba(0,0,0,0.18) !important;
                 }
                 button:active, [role="button"]:active { 
-                    transform: translateY(1px) scale(0.97) !important; 
+                    scale: 0.97 !important; 
                 }
                 ${MODAL_SELECTOR} {
                     animation: webPopupEntrance 0.45s cubic-bezier(0.16, 1, 0.3, 1) both !important;
+                    transform-origin: center center !important;
                 }
                 @keyframes webPopupEntrance {
                     0% {
                         opacity: 0;
-                        transform: scale(0.88) translateY(-18px);
+                        scale: 0.88;
                         filter: blur(2px);
                     }
                     60% {
                         opacity: 1;
-                        transform: scale(1.03) translateY(2px);
+                        scale: 1.03;
                         filter: blur(0px);
                     }
                     82% {
-                        transform: scale(0.99) translateY(-1px);
+                        scale: 0.99;
                     }
                     100% {
                         opacity: 1;
-                        transform: scale(1) translateY(0);
+                        scale: 1;
                         filter: none;
                     }
                 }` : ''}
@@ -799,8 +911,162 @@
         return currentSettings.bakedImage || null;
     }
 
+    function updateMediaLayer(forceAnimate = false) {
+        if (!isTopFrame) return;
+        initContainer();
+
+        const preBakedSrc = getPreBakedSource();
+        const isVideoMedia = (currentSettings.mediaType === 'video') ||
+            /\.mp4(\?|$)/i.test(currentSettings.imageUrl || '') ||
+            (currentSettings.imageDataUrl && currentSettings.imageDataUrl.startsWith('data:video/'));
+
+        const isBuiltIn = currentSettings.imageName === 'Built-in background' || currentSettings.imageUrl === 'icons/background.png';
+        const rawSrc = currentSettings.imageUrl ||
+            currentSettings.imageDataUrl ||
+            (preBakedSrc ? '__prebaked__' : (isVideoMedia ? '__video__' : (isBuiltIn ? 'icons/background.png' : '')));
+        const imgSrc = rawSrc === 'icons/background.png'
+            ? chrome.runtime.getURL('icons/background.png') : rawSrc;
+        const imgName = currentSettings.imageName || '';
+        const imgLen = imgSrc.length;
+
+        const dimAlpha = Math.max(0, Math.min(1, parseFloat(currentSettings.dimLevel ?? 0.75)));
+        const blurAmount = Math.max(0, Number(currentSettings.blurIntensity || 0));
+        const [dimR, dimG, dimB] = getDimColorRgb();
+
+        bgContainer.style.backgroundColor = `rgb(${dimR},${dimG},${dimB})`;
+        bgContainer.style.opacity = '1';
+
+        if (bgOverlay) {
+            bgOverlay.style.display = 'block';
+            bgOverlay.style.opacity = '1';
+            bgOverlay.style.backgroundColor = `rgba(${dimR},${dimG},${dimB},${dimAlpha})`;
+        }
+
+        if (!imgSrc) {
+            if (bgCanvas) { bgCanvas.style.display = 'none'; bgCanvas.style.opacity = '0'; }
+            if (bgImage) { bgImage.src = ''; bgImage.style.opacity = '0'; }
+            if (bgVideo) { bgVideo.removeAttribute('src'); bgVideo.style.opacity = '0'; }
+            lastLoadedSrc = '';
+            lastRequestedSrc = '';
+            return;
+        }
+
+        if (isVideoMedia) {
+            if (bgCanvas) bgCanvas.style.display = 'none';
+            if (bgImage) bgImage.style.opacity = '0';
+            const videoKey = `${currentSettings.imageUrl || ''}|${currentSettings.imageName || ''}|video`;
+            const hasChanged = videoKey !== lastRequestedSrc || currentSettings.mediaType !== lastRequestedType;
+
+            if (hasChanged) {
+                lastRequestedSrc = videoKey;
+                lastRequestedType = currentSettings.mediaType;
+                lastLoadedLength = imgLen;
+                lastLoadedName = imgName;
+                hasAnimatedCurrentMedia = false;
+                const videoPageUrl = chrome.runtime.getURL('video-bg.html');
+                const showVideo = () => {
+                    lastLoadedSrc = videoKey;
+                    bgVideo.style.opacity = '1';
+                    if (bgVideo.contentWindow) {
+                        try {
+                            bgVideo.contentWindow.postMessage({ type: 'set-blur', blur: blurAmount }, '*');
+                            bgVideo.contentWindow.postMessage({ type: 'set-dim-paused', paused: dimAlpha >= 0.99 }, '*');
+                        } catch (e) { }
+                    }
+                    if (!hasAnimatedCurrentMedia) {
+                        hasAnimatedCurrentMedia = true;
+                        animateBackground(bgVideo);
+                    }
+                };
+                if (!bgVideo.src || !bgVideo.src.includes('video-bg.html')) {
+                    bgVideo.onload = showVideo;
+                    bgVideo.src = videoPageUrl;
+                } else {
+                    showVideo();
+                    if (bgVideo.contentWindow) {
+                        try { bgVideo.contentWindow.postMessage({ type: 'update-video' }, '*'); } catch (e) { }
+                    }
+                }
+            } else {
+                bgVideo.style.opacity = '1';
+                if (bgVideo.contentWindow) {
+                    try {
+                        bgVideo.contentWindow.postMessage({ type: 'set-blur', blur: blurAmount }, '*');
+                        bgVideo.contentWindow.postMessage({ type: 'set-dim-paused', paused: dimAlpha >= 0.99 }, '*');
+                    } catch (e) { }
+                }
+            }
+        } else {
+            // === IMAGE / GIF MODE ===
+            if (bgVideo) {
+                bgVideo.style.opacity = '0';
+                if (bgVideo.hasAttribute('src')) bgVideo.removeAttribute('src');
+            }
+
+            const activeSrc = preBakedSrc || getBlobUrl(imgSrc);
+            const hasImageChanged = activeSrc !== lastLoadedSrc ||
+                imgSrc !== lastRequestedSrc ||
+                currentSettings.mediaType !== lastRequestedType ||
+                bgImage.src !== activeSrc;
+
+            if (hasImageChanged) {
+                lastRequestedSrc = imgSrc;
+                lastRequestedType = currentSettings.mediaType;
+                lastLoadedLength = imgLen;
+                lastLoadedName = imgName;
+
+                if (bgCanvas) {
+                    bgCanvas.style.opacity = '0';
+                    bgCanvas.style.display = 'none';
+                }
+                bgImage.style.opacity = '0';
+
+                bgImage.onload = () => {
+                    lastLoadedSrc = activeSrc;
+                    bgImage.style.opacity = '1';
+                    if (blurAmount > 0) {
+                        renderCanvasBlur(bgImage, blurAmount);
+                    } else {
+                        if (bgCanvas) bgCanvas.style.display = 'none';
+                        bgImage.style.display = 'block';
+                        bgImage.style.filter = 'none';
+                        bgImage.style.webkitFilter = 'none';
+                    }
+                    if (!hasAnimatedCurrentMedia) {
+                        hasAnimatedCurrentMedia = true;
+                        animateBackground(bgCanvas && blurAmount > 0 ? bgCanvas : bgImage);
+                    }
+                };
+
+                bgImage.onerror = () => {
+                    bgImage.src = '';
+                    bgImage.style.opacity = '0';
+                    if (bgCanvas) bgCanvas.style.display = 'none';
+                    lastLoadedSrc = '';
+                    lastRequestedSrc = '';
+                };
+
+                bgImage.src = activeSrc;
+            } else {
+                // Media already loaded! Update blur immediately on canvas
+                if (blurAmount > 0) {
+                    renderCanvasBlur(bgImage, blurAmount);
+                } else {
+                    if (bgCanvas) bgCanvas.style.display = 'none';
+                    bgImage.style.display = 'block';
+                    bgImage.style.opacity = '1';
+                    bgImage.style.filter = 'none';
+                    bgImage.style.webkitFilter = 'none';
+                }
+                if (forceAnimate && currentSettings.animationsEnabled) {
+                    animateBackground(bgCanvas && blurAmount > 0 ? bgCanvas : bgImage);
+                }
+            }
+        }
+    }
+
     /** ==================== APPLY ==================== */
-    function apply(forceReset = true) {
+    function apply(forceReset = false) {
         initStyleTags();
 
         if (!currentSettings.isEnabled || !isSiteAllowed()) {
@@ -808,300 +1074,27 @@
             return;
         }
 
-        if (forceReset) {
-            resetEffects(false);
-        }
-
-        tagSurfaces(document.body, !forceReset);
         applyGlassStep();
+        updateMediaLayer(forceReset);
         applyTextColorCorrection();
 
-        if (!isTopFrame) return;
-        initContainer();
-
-        const preBakedSrc = getPreBakedSource();
-        const isVideoMedia = (currentSettings.mediaType === 'video') ||
-            /\.mp4(\?|$)/i.test(currentSettings.imageUrl || '') ||
-            (currentSettings.imageDataUrl && currentSettings.imageDataUrl.startsWith('data:video/'));
-
-        const rawSrc = currentSettings.imageUrl ||
-            currentSettings.imageDataUrl ||
-            (preBakedSrc ? '__prebaked__' : (isVideoMedia ? '__video__' : 'icons/background.png'));
-        const imgSrc = rawSrc === 'icons/background.png'
-            ? chrome.runtime.getURL('icons/background.png') : rawSrc;
-        const imgName = currentSettings.imageName || '';
-        const imgLen = imgSrc.length;
-
-        bgContainer.style.transition = 'none';
-        bgImage.style.transition = 'none';
-        bgVideo.style.transition = 'none';
-        // bgOverlay enabled
-
-        const dimAlpha = Math.max(0, Math.min(1, parseFloat(currentSettings.dimLevel ?? 0.75)));
-        const blurAmount = Math.max(0, Number(currentSettings.blurIntensity || 0));
-        const [dimR, dimG, dimB] = getDimColorRgb();
-
-        bgContainer.style.backgroundColor = `rgb(${dimR},${dimG},${dimB})`;
-        bgContainer.style.opacity = '1';
-
-        if (bgOverlay) {
-            bgOverlay.style.display = 'block';
-            bgOverlay.style.opacity = '1';
-            bgOverlay.style.backgroundColor = `rgba(${dimR},${dimG},${dimB},${dimAlpha})`;
-        }
-        const mediaOpacity = '1';
-
-        if (imgSrc) {
-            const isHeavy = imgLen > 10000000;
-
-            if (isVideoMedia) {
-                const videoKey = `${currentSettings.imageUrl || ''}|${currentSettings.imageName || ''}|video`;
-                const hasChanged = videoKey !== lastRequestedSrc ||
-                    currentSettings.mediaType !== lastRequestedType;
-
-                if (hasChanged) {
-                    lastRequestedSrc = videoKey;
-                    lastRequestedType = currentSettings.mediaType;
-                    lastLoadedLength = imgLen;
-                    lastLoadedName = imgName;
-                    hasAnimatedCurrentMedia = false;
-                    const currentSession = ++loadSessionId;
-
-                    if (isHeavy) {
-                        pendingHeavyLoad = true;
-                        if (pageSpinner) pageSpinner.classList.add('visible');
-                        clearTimeout(pendingLoadTimer);
-                        pendingLoadTimer = setTimeout(() => {
-                            if (pendingHeavyLoad && loadSessionId === currentSession) {
-                                pendingHeavyLoad = false;
-                                if (pageSpinner) pageSpinner.classList.remove('visible');
-                                apply(false);
-                            }
-                        }, 3000);
-                    } else {
-                        pendingHeavyLoad = false;
-                    }
-
-                    // === VIDEO MODE ===
-                    bgImage.style.opacity = '0';
-                    bgImage.src = '';
-
-                    try {
-                        const videoPageUrl = chrome.runtime.getURL('video-bg.html');
-                        const showVideo = () => {
-                            if (loadSessionId === currentSession) {
-                                lastLoadedSrc = videoKey;
-                                pendingHeavyLoad = false;
-                                if (pageSpinner) pageSpinner.classList.remove('visible');
-                                clearTimeout(pendingLoadTimer);
-                                bgVideo.style.opacity = mediaOpacity;
-                                if (bgVideo.contentWindow) {
-                                    try {
-                                        bgVideo.contentWindow.postMessage({
-                                            type: 'set-blur',
-                                            blur: Number(currentSettings.blurIntensity || 0)
-                                        }, '*');
-                                        bgVideo.contentWindow.postMessage({
-                                            type: 'set-dim-paused',
-                                            paused: dimAlpha >= 0.99
-                                        }, '*');
-                                    } catch (e) { }
-                                }
-                                if (!hasAnimatedCurrentMedia) {
-                                    hasAnimatedCurrentMedia = true;
-                                    animateBackground(bgVideo);
-                                }
-                            }
-                        };
-                        if (!bgVideo.src || !bgVideo.src.includes('video-bg.html')) {
-                            bgVideo.onload = showVideo;
-                            bgVideo.src = videoPageUrl;
-                        } else {
-                            showVideo();
-                            if (bgVideo.contentWindow) {
-                                try {
-                                    bgVideo.contentWindow.postMessage({ type: 'update-video' }, '*');
-                                } catch (e) { }
-                            }
-                        }
-                    } catch (e) {
-                        console.error('Video iframe setup failed:', e);
-                    }
-                } else if (!pendingHeavyLoad) {
-                    bgVideo.style.opacity = mediaOpacity;
-                }
-
-                if (bgVideo && bgVideo.contentWindow) {
-                    try {
-                        bgVideo.contentWindow.postMessage({
-                            type: 'set-blur',
-                            blur: Number(currentSettings.blurIntensity || 0)
-                        }, '*');
-                        bgVideo.contentWindow.postMessage({
-                            type: 'set-dim-paused',
-                            paused: dimAlpha >= 0.99
-                        }, '*');
-                    } catch (e) { }
-                }
-            } else {
-                // === IMAGE / GIF MODE ===
-                bgVideo.style.opacity = '0';
-                if (bgVideo.hasAttribute('src')) bgVideo.removeAttribute('src');
-
-                const activeSrc = preBakedSrc || (imgSrc.startsWith('data:') ? (currentBlobUrl = dataUrlToBlobUrl(imgSrc)) : imgSrc);
-
-                if (currentBlobUrl && preBakedSrc) {
-                    URL.revokeObjectURL(currentBlobUrl);
-                    currentBlobUrl = null;
-                }
-
-                const targetOpacity = preBakedSrc ? '1' : mediaOpacity;
-
-                const hasImageChanged = activeSrc !== lastLoadedSrc ||
-                    imgSrc !== lastRequestedSrc ||
-                    currentSettings.mediaType !== lastRequestedType ||
-                    bgImage.src !== activeSrc;
-
-                if (hasImageChanged) {
-                    lastRequestedSrc = imgSrc;
-                    lastRequestedType = currentSettings.mediaType;
-                    lastLoadedLength = imgLen;
-                    lastLoadedName = imgName;
-                    const currentSession = ++loadSessionId;
-
-                    if (isHeavy && !preBakedSrc) {
-                        pendingHeavyLoad = true;
-                        if (pageSpinner) pageSpinner.classList.add('visible');
-                        clearTimeout(pendingLoadTimer);
-                        pendingLoadTimer = setTimeout(() => {
-                            if (pendingHeavyLoad && loadSessionId === currentSession) {
-                                pendingHeavyLoad = false;
-                                if (pageSpinner) pageSpinner.classList.remove('visible');
-                                apply(false);
-                            }
-                        }, 3000);
-                    } else {
-                        pendingHeavyLoad = false;
-                    }
-
-                    bgImage.onerror = () => {
-                        if (loadSessionId === currentSession) {
-                            const fallback = chrome.runtime.getURL('icons/background.png');
-                            if (bgImage.src !== fallback) {
-                                bgImage.src = fallback;
-                                return;
-                            }
-                            pendingHeavyLoad = false;
-                            pageSpinner?.classList.remove('visible');
-                            lastLoadedLength = 0;
-                            lastLoadedName = '';
-                            lastRequestedSrc = '';
-                            lastLoadedSrc = '';
-                        }
-                    };
-
-                    bgImage.onload = () => {
-                        if (loadSessionId === currentSession) {
-                            lastLoadedSrc = activeSrc;
-                            pendingHeavyLoad = false;
-                            if (pageSpinner) pageSpinner.classList.remove('visible');
-                            clearTimeout(pendingLoadTimer);
-                            bgImage.style.opacity = targetOpacity;
-                            if (!hasAnimatedCurrentMedia) {
-                                hasAnimatedCurrentMedia = true;
-                                animateBackground(bgImage);
-                            }
-                        }
-                    };
-
-                    bgImage.src = activeSrc;
-                    lastLoadedSrc = activeSrc;
-                    bgImage.style.opacity = targetOpacity;
-                } else if (!pendingHeavyLoad) {
-                    bgImage.style.opacity = targetOpacity;
-                }
-
-                applyImageBlur(bgImage, currentSettings.blurIntensity || 0);
+        // Run surface tagging incrementally in idle to keep UI thread 100% fluid without layout thrashing
+        scheduleIdle(() => {
+            if (currentSettings.isEnabled && isSiteAllowed()) {
+                tagSurfaces(document.body, true);
+                applyGlassStep();
+                applyTextColorCorrection();
             }
-        }
+        });
     }
 
-    /** Fast-path background, blur, and dim update */
     function updateBackgroundOnly() {
         if (!currentSettings.isEnabled || !isSiteAllowed()) {
             resetEffects(true);
             return;
         }
-
         applyGlassStep();
-
-        if (!isTopFrame) return;
-        initContainer();
-
-        const preBakedSrc = getPreBakedSource();
-        const isVideoMedia = (currentSettings.mediaType === 'video') ||
-            /\.mp4(\?|$)/i.test(currentSettings.imageUrl || '') ||
-            (currentSettings.imageDataUrl && currentSettings.imageDataUrl.startsWith('data:video/'));
-
-        const rawSrc = currentSettings.imageUrl ||
-            currentSettings.imageDataUrl ||
-            (preBakedSrc ? '__prebaked__' : (isVideoMedia ? '__video__' : 'icons/background.png'));
-        const imgSrc = rawSrc === 'icons/background.png'
-            ? chrome.runtime.getURL('icons/background.png') : rawSrc;
-
-        // bgOverlay enabled
-        const dimAlpha = Math.max(0, Math.min(1, parseFloat(currentSettings.dimLevel ?? 0.75)));
-        const blurAmount = Math.max(0, Number(currentSettings.blurIntensity || 0));
-        const [dimR, dimG, dimB] = getDimColorRgb();
-
-        bgContainer.style.backgroundColor = `rgb(${dimR},${dimG},${dimB})`;
-        bgContainer.style.opacity = '1';
-
-        if (bgOverlay) {
-            bgOverlay.style.display = 'block';
-            bgOverlay.style.opacity = '1';
-            bgOverlay.style.backgroundColor = `rgba(${dimR},${dimG},${dimB},${dimAlpha})`;
-        }
-        const mediaOpacity = '1';
-
-        if (isVideoMedia) {
-            bgImage.style.opacity = '0';
-            const videoPageUrl = chrome.runtime.getURL('video-bg.html');
-            if (!bgVideo.src || !bgVideo.src.includes('video-bg.html')) {
-                bgVideo.src = videoPageUrl;
-            }
-            bgVideo.style.opacity = mediaOpacity;
-            if (bgVideo && bgVideo.contentWindow) {
-                try {
-                    bgVideo.contentWindow.postMessage({
-                        type: 'set-blur',
-                        blur: Number(currentSettings.blurIntensity || 0)
-                    }, '*');
-                    bgVideo.contentWindow.postMessage({
-                        type: 'set-dim-paused',
-                        paused: dimAlpha >= 0.99
-                    }, '*');
-                } catch (e) { }
-            }
-        } else {
-            bgVideo.style.opacity = '0';
-            if (bgVideo.hasAttribute('src')) bgVideo.removeAttribute('src');
-
-            const activeSrc = preBakedSrc || (imgSrc.startsWith('data:') ? (currentBlobUrl = dataUrlToBlobUrl(imgSrc)) : imgSrc);
-
-            if (currentBlobUrl && preBakedSrc) {
-                URL.revokeObjectURL(currentBlobUrl);
-                currentBlobUrl = null;
-            }
-
-            if (activeSrc && bgImage.src !== activeSrc) {
-                bgImage.src = activeSrc;
-                lastLoadedSrc = activeSrc;
-            }
-
-            bgImage.style.opacity = '1';
-            applyImageBlur(bgImage, currentSettings.blurIntensity || 0);
-        }
+        updateMediaLayer();
     }
 
     function animateBackground(media) {
@@ -1121,13 +1114,15 @@
         ];
 
         const anim = media.animate(keyframes, {
-            duration: 650,
+            duration: 2400,
             easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
             fill: 'forwards'
         });
 
         anim.onfinish = () => {
+            try { anim.cancel(); } catch (e) { }
             media.style.clipPath = 'none';
+            media.style.opacity = '1';
         };
     }
 
@@ -1135,9 +1130,7 @@
         if (location.href === lastRouteUrl) return;
         lastRouteUrl = location.href;
         evaluatedElements = new WeakSet();
-        fetchSettings(() => {
-            apply(false);
-        });
+        apply(false);
     }
 
     /** ==================== OBSERVER ==================== */
@@ -1261,15 +1254,22 @@
             return;
         }
 
-        // Langsung terapkan perubahan seketika (real-time) tanpa harus restart browser
+        // Langsung terapkan perubahan seketika (real-time) tanpa delay dan tanpa reload
+        const handleApplySettings = debounce((newSettings) => {
+            if (newSettings) {
+                currentSettings = normalizeSettings(Object.assign({}, currentSettings, newSettings));
+                if (newSettings.imageUrl && !newSettings.imageUrl.startsWith('data:')) {
+                    delete currentSettings.imageDataUrl;
+                }
+            }
+            apply(false);
+        }, 16);
+
         if (chrome?.storage?.onChanged) {
             chrome.storage.onChanged.addListener((changes, area) => {
                 if (area && area !== 'local') return;
-                lastLoadedSrc = '';
-                lastRequestedSrc = '';
-                fetchSettings(() => {
-                    apply(true);
-                    updateBackgroundOnly();
+                fetchSettings((latest) => {
+                    handleApplySettings(latest);
                 });
             });
         }
@@ -1277,17 +1277,13 @@
         if (chrome?.runtime?.onMessage) {
             chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 if (message?.type === 'FORCE_APPLY_SETTINGS') {
-                    lastLoadedSrc = '';
-                    lastRequestedSrc = '';
                     if (message.settings) {
-                        currentSettings = normalizeSettings(Object.assign({}, currentSettings, message.settings));
-                        apply(true);
-                        updateBackgroundOnly();
+                        handleApplySettings(message.settings);
+                    } else {
+                        fetchSettings((latest) => {
+                            handleApplySettings(latest);
+                        });
                     }
-                    fetchSettings(() => {
-                        apply(true);
-                        updateBackgroundOnly();
-                    });
                     sendResponse?.({ status: 'ok' });
                 }
             });
@@ -1305,7 +1301,14 @@
             }
         });
 
-        const runAutoApply = () => fetchSettings(() => apply(true));
+        const runAutoApply = () => {
+            if (hasAnimatedInitialLoad) {
+                fetchSettings(() => apply(false));
+                return;
+            }
+            hasAnimatedInitialLoad = true;
+            fetchSettings(() => apply(true));
+        };
         const refreshDomEffects = () => {
             if (currentSettings.isEnabled && isSiteAllowed()) {
                 scheduleIdle(() => {
@@ -1319,8 +1322,8 @@
         if (document.readyState === "complete" || document.readyState === "interactive") {
             runAutoApply();
         } else {
-            window.addEventListener("DOMContentLoaded", runAutoApply);
-            window.addEventListener("load", () => setTimeout(runAutoApply, 100));
+            window.addEventListener("DOMContentLoaded", runAutoApply, { once: true });
+            window.addEventListener("load", () => setTimeout(refreshDomEffects, 50), { once: true });
         }
 
         [400, 1500].forEach(delay => {
@@ -1347,6 +1350,17 @@
             setTimeout(refreshRoute, 200);
         });
     }
+
+        let canvasResizeTimer = null;
+        window.addEventListener('resize', () => {
+            clearTimeout(canvasResizeTimer);
+            canvasResizeTimer = setTimeout(() => {
+                const blurVal = Number(currentSettings.blurIntensity || 0);
+                if (blurVal > 0 && bgImage && bgCanvas && bgCanvas.style.display !== 'none') {
+                    renderCanvasBlur(bgImage, blurVal);
+                }
+            }, 250);
+        }, { passive: true });
 
     initialize();
 })();

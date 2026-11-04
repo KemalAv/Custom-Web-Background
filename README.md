@@ -1,4 +1,4 @@
-# Custom Web Background - Add Wallpaper to Any Websites
+# Custom Web Background - Add Wallpaper to Any Websites!
 
 Tired of plain, boring white and dark pages? This extension lets you set custom image or video wallpapers behind every website you visit.
 

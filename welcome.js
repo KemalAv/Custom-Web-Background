@@ -493,6 +493,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (url) {
       currentBg = url;
       currentBgType = /\.mp4(\?|$)/i.test(url) ? "video" : "image";
+      mediaFileInput.value = "";
       updateMockup();
     }
   });
@@ -502,6 +503,7 @@ document.addEventListener("DOMContentLoaded", () => {
     currentBg = defaultWallpaper;
     currentBgType = "image";
     mediaUrlInput.value = "";
+    mediaFileInput.value = "";
     updateMockup();
   });
 
@@ -540,6 +542,7 @@ document.addEventListener("DOMContentLoaded", () => {
     currentBg = defaultWallpaper;
     currentBgType = "image";
     mediaUrlInput.value = "";
+    mediaFileInput.value = "";
 
     updateMockup();
   });
@@ -591,8 +594,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.remove(["bakedImage", "bakedImageDark", "bakedImageLight"]);
-      chrome.storage.local.set(settings, () => {
+      const keysToRemove = ["bakedImage", "bakedImageDark", "bakedImageLight"];
+      if (!currentBg.startsWith("data:")) {
+        keysToRemove.push("imageDataUrl");
+      }
+      chrome.storage.local.remove(keysToRemove, () => {
+        chrome.storage.local.set(settings, () => {
         chrome.tabs.query({}, (tabs) => {
           tabs.forEach((tab) => {
             if (tab.id) {
@@ -612,6 +619,7 @@ document.addEventListener("DOMContentLoaded", () => {
           btnApplySave.textContent = origText;
           btnApplySave.style.backgroundColor = "";
         }, 1500);
+        });
       });
     } else {
       localStorage.setItem("custom_web_bg_settings", JSON.stringify(settings));

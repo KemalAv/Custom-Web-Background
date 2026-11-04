@@ -49,7 +49,8 @@
         video.style.width = '100%';
         video.style.height = '100%';
         video.style.objectFit = 'cover';
-        video.style.transform = 'translateZ(0)';
+        video.style.transform = 'translate3d(0, 0, 0)';
+        video.style.backfaceVisibility = 'hidden';
         video.style.transformOrigin = 'center center';
         video.style.filter = blur > 0 ? `blur(${blur}px)` : 'none';
     }
@@ -126,7 +127,7 @@
                         { clipPath: 'circle(90% at 50% 50%)', opacity: 1, offset: 0.55 },
                         { clipPath: 'circle(150% at 50% 50%)', opacity: 1, offset: 1.0 }
                     ], {
-                        duration: 650,
+                        duration: 2400,
                         easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
                         fill: 'forwards'
                     });

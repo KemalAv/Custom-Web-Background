@@ -332,6 +332,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (url) {
       currentBg = url;
       currentBgType = /\.mp4(\?|$)/i.test(url) ? "video" : "image";
+      mediaFileInput.value = "";
     }
   });
 
@@ -340,6 +341,7 @@ document.addEventListener("DOMContentLoaded", () => {
     currentBg = defaultWallpaper;
     currentBgType = "image";
     mediaUrlInput.value = "";
+    mediaFileInput.value = "";
   });
 
   // Reset Defaults
@@ -426,8 +428,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.remove(["bakedImage", "bakedImageDark", "bakedImageLight"]);
-      chrome.storage.local.set(settings, () => {
+      const keysToRemove = ["bakedImage", "bakedImageDark", "bakedImageLight"];
+      if (!currentBg.startsWith("data:")) {
+        keysToRemove.push("imageDataUrl");
+      }
+      chrome.storage.local.remove(keysToRemove, () => {
+        chrome.storage.local.set(settings, () => {
         // Broadcast force update to active tabs
         chrome.tabs.query({}, (tabs) => {
           tabs.forEach((tab) => {
@@ -449,6 +455,7 @@ document.addEventListener("DOMContentLoaded", () => {
           btnApplySave.textContent = origText;
           btnApplySave.style.backgroundColor = "";
         }, 1200);
+        });
       });
     }
   });
