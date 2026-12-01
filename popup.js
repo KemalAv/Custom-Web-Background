@@ -1,4 +1,36 @@
 document.addEventListener("DOMContentLoaded", () => {
+  // In-page notice instead of alert(): Chrome adds a "Prevent this page from
+  // creating additional dialogs" checkbox to native alerts, which we avoid here.
+  function showNotice(message) {
+    document.getElementById("cwb-notice")?.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "cwb-notice";
+    overlay.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:2147483647;padding:16px;box-sizing:border-box;font:14px/1.45 system-ui,sans-serif";
+    const box = document.createElement("div");
+    box.setAttribute("role", "alertdialog");
+    box.style.cssText = "background:#fff;color:#1f2937;border-radius:12px;max-width:360px;width:100%;padding:18px 18px 14px;box-shadow:0 12px 36px rgba(0,0,0,.3)";
+    const text = document.createElement("p");
+    text.textContent = message;
+    text.style.cssText = "margin:0 0 14px";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.textContent = "OK";
+    ok.style.cssText = "float:right;background:#2563eb;color:#fff;border:0;border-radius:8px;padding:7px 18px;cursor:pointer;font:inherit";
+    box.append(text, ok);
+    overlay.append(box);
+    document.body.append(overlay);
+    const close = () => {
+      overlay.remove();
+      document.removeEventListener("keydown", onKey);
+    };
+    const onKey = (e) => { if (e.key === "Escape" || e.key === "Enter") close(); };
+    ok.addEventListener("click", close);
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
+    // Registered after this key event finishes, so the Enter that opened it does not close it.
+    setTimeout(() => document.addEventListener("keydown", onKey), 0);
+    ok.focus();
+  }
+
   // Elements
   const enableExtension = document.getElementById("enableExtension");
   const modeButtons = document.querySelectorAll(".mode-btn");
@@ -38,9 +70,33 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const defaultWallpaper = "icons/background.png";
   let currentBg = defaultWallpaper;
+  // True only after the user picks a new uploaded file. An unchanged upload is
+  // not written again: re-saving a large file sent a copy of it (old and new)
+  // to every open tab on each save, which piled up memory.
+  let uploadChanged = false;
   let currentBgType = "image";
   let activeMode = "none";
   let specificSites = [];
+  let excludedSites = [];
+
+  // "specific" and "exclude" each keep their own list of up to 10 websites
+  function currentSiteMode() {
+    return document.querySelector('input[name="targetWebsites"]:checked')?.value || "all";
+  }
+  function siteList() {
+    return currentSiteMode() === "exclude" ? excludedSites : specificSites;
+  }
+  function setSiteList(list) {
+    if (currentSiteMode() === "exclude") excludedSites = list;
+    else specificSites = list;
+  }
+  function updateSiteHint() {
+    const hint = document.getElementById("siteHintMsg");
+    if (!hint) return;
+    hint.textContent = currentSiteMode() === "exclude"
+      ? "Wallpaper will be turned off on these domains and stay on everywhere else."
+      : "Wallpaper will only activate on these specified domains.";
+  }
   const MAX_SITES = 10;
 
   // Clean domain helper
@@ -55,18 +111,19 @@ document.addEventListener("DOMContentLoaded", () => {
   // Render Specific Sites (Max 10)
   function renderSpecificSites() {
     sitesList.innerHTML = "";
-    specificSites.forEach((domain) => {
+    siteList().forEach((domain) => {
       const chip = document.createElement("span");
       chip.className = "site-chip";
       chip.innerHTML = `${domain} <span class="site-chip-remove" data-domain="${domain}" title="Remove">×</span>`;
       sitesList.appendChild(chip);
     });
 
-    const count = specificSites.length;
+    const count = siteList().length;
     sitesLimitTag.textContent = `${count}/${MAX_SITES} sites`;
 
-    const isSpecific = document.querySelector('input[name="targetWebsites"]:checked')?.value === "specific";
-    siteCounter.textContent = isSpecific ? `${count}/${MAX_SITES} sites` : "All Sites";
+    const isListMode = currentSiteMode() !== "all";
+    siteCounter.textContent = isListMode ? `${count}/${MAX_SITES} sites` : "All Sites";
+    updateSiteHint();
 
     const isFull = count >= MAX_SITES;
     siteInput.disabled = isFull;
@@ -78,7 +135,7 @@ document.addEventListener("DOMContentLoaded", () => {
     sitesList.querySelectorAll(".site-chip-remove").forEach((btn) => {
       btn.addEventListener("click", () => {
         const targetDomain = btn.dataset.domain;
-        specificSites = specificSites.filter((d) => d !== targetDomain);
+        setSiteList(siteList().filter((d) => d !== targetDomain));
         renderSpecificSites();
       });
     });
@@ -87,12 +144,12 @@ document.addEventListener("DOMContentLoaded", () => {
   function addSite(rawDomain) {
     const domain = cleanDomain(rawDomain);
     if (!domain) return;
-    if (specificSites.length >= MAX_SITES) {
-      alert("Maximum limit of 10 specific websites reached.");
+    if (siteList().length >= MAX_SITES) {
+      showNotice("Maximum limit of 10 websites reached.");
       return;
     }
-    if (!specificSites.includes(domain)) {
-      specificSites.push(domain);
+    if (!siteList().includes(domain)) {
+      siteList().push(domain);
       renderSpecificSites();
       siteInput.value = "";
     }
@@ -109,10 +166,10 @@ document.addEventListener("DOMContentLoaded", () => {
             if (domain && !domain.startsWith("chrome")) {
               addSite(domain);
             } else {
-              alert("Could not detect a standard web domain on this tab.");
+              showNotice("Could not detect a standard web domain on this tab.");
             }
           } catch (e) {
-            alert("Could not extract domain from active tab.");
+            showNotice("Could not extract domain from active tab.");
           }
         }
       });
@@ -130,12 +187,13 @@ document.addEventListener("DOMContentLoaded", () => {
   // Target Websites Radio Toggle
   function toggleSpecificSites(isSpecific) {
     specificSitesWrapper.style.display = isSpecific ? "flex" : "none";
-    siteCounter.textContent = isSpecific ? `${specificSites.length}/${MAX_SITES} sites` : "All Sites";
+    siteCounter.textContent = isSpecific ? `${siteList().length}/${MAX_SITES} sites` : "All Sites";
   }
 
   radioTargetWebsites.forEach((radio) => {
     radio.addEventListener("change", (e) => {
-      toggleSpecificSites(e.target.value === "specific");
+      toggleSpecificSites(e.target.value !== "all");
+      renderSpecificSites();
     });
   });
 
@@ -194,12 +252,16 @@ document.addEventListener("DOMContentLoaded", () => {
       if (data.specificSites && Array.isArray(data.specificSites)) {
         specificSites = data.specificSites.slice(0, MAX_SITES);
       }
+      if (data.excludedSites && Array.isArray(data.excludedSites)) {
+        excludedSites = data.excludedSites.slice(0, MAX_SITES);
+      }
       renderSpecificSites();
 
       if (data.siteMode) {
         const r = document.querySelector(`input[name="targetWebsites"][value="${data.siteMode}"]`);
         if (r) r.checked = true;
-        toggleSpecificSites(data.siteMode === "specific");
+        toggleSpecificSites(data.siteMode !== "all");
+        renderSpecificSites();
       }
 
       if (data.animationsEnabled !== undefined) {
@@ -265,8 +327,20 @@ document.addEventListener("DOMContentLoaded", () => {
     if (targetBtn) targetBtn.classList.add("active");
   }
 
+  // Warning shown when the user switches into a see-through mode
+  const MODE_WARNINGS = {
+    glass: "Warning: Glass UI can make some popups transparent and some parts blurry.",
+    transparent: "Warning: Transparent mode can make some parts hard to read, because popups and almost everything become transparent."
+  };
+
   modeButtons.forEach((btn) => {
-    btn.addEventListener("click", () => setMode(btn.dataset.mode));
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.mode;
+      const changed = mode !== activeMode;
+      setMode(mode);
+      // Delay so the new selection is painted before the dialog blocks the page
+      if (changed && MODE_WARNINGS[mode]) setTimeout(() => showNotice(MODE_WARNINGS[mode]), 50);
+    });
   });
 
   // Slider Events
@@ -320,6 +394,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const reader = new FileReader();
       reader.onload = (event) => {
         currentBg = event.target.result;
+        uploadChanged = true;
         mediaUrlInput.value = "";
       };
       reader.readAsDataURL(file);
@@ -344,6 +419,15 @@ document.addEventListener("DOMContentLoaded", () => {
     mediaFileInput.value = "";
   });
 
+  // Short fingerprint so tabs can tell uploaded files apart without keeping them in memory
+  function mediaStamp(data) {
+    let hash = 2166136261;
+    const step = Math.max(1, Math.floor(data.length / 4096));
+    for (let i = 0; i < data.length; i += step) hash = Math.imul(hash ^ data.charCodeAt(i), 16777619);
+    for (let i = Math.max(0, data.length - 256); i < data.length; i++) hash = Math.imul(hash ^ data.charCodeAt(i), 16777619);
+    return `${data.length}-${hash >>> 0}`;
+  }
+
   // Reset Defaults
   btnResetDefaults.addEventListener("click", () => {
     enableExtension.checked = true;
@@ -353,6 +437,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (allRadio) allRadio.checked = true;
     toggleSpecificSites(false);
     specificSites = [];
+    excludedSites = [];
     renderSpecificSites();
 
     enableAnimations.checked = false;
@@ -403,6 +488,7 @@ document.addEventListener("DOMContentLoaded", () => {
       siteMode: siteModeVal,
       target: siteModeVal,
       specificSites: specificSites.slice(0, MAX_SITES),
+      excludedSites: excludedSites.slice(0, MAX_SITES),
       animationsEnabled: enableAnimations.checked,
       animations: enableAnimations.checked,
       autoTextColor: correctTextColor.checked,
@@ -417,31 +503,36 @@ document.addEventListener("DOMContentLoaded", () => {
       darkThemeColor: darkThemePicker.value,
       autoLightColor: lightThemePicker.value,
       lightThemeColor: lightThemePicker.value,
-      imageUrl: currentBg,
-      media: currentBg,
+      // An uploaded file is stored only once, in imageDataUrl
+      imageUrl: currentBg.startsWith("data:") ? "" : currentBg,
       mediaType: currentBgType,
       imageName: currentBg === defaultWallpaper ? "Built-in background" : "Custom media"
     };
 
     if (currentBg.startsWith("data:")) {
-      settings.imageDataUrl = currentBg;
+      if (uploadChanged) {
+        settings.imageDataUrl = currentBg;
+        settings.mediaStamp = mediaStamp(currentBg);
+      }
+    } else {
+      settings.media = currentBg;
     }
 
     if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-      const keysToRemove = ["bakedImage", "bakedImageDark", "bakedImageLight"];
+      const keysToRemove = ["bakedImage", "bakedImageDark", "bakedImageLight", "media"];
       if (!currentBg.startsWith("data:")) {
-        keysToRemove.push("imageDataUrl");
+        keysToRemove.push("imageDataUrl", "mediaStamp");
       }
       chrome.storage.local.remove(keysToRemove, () => {
         chrome.storage.local.set(settings, () => {
+        uploadChanged = false;
         // Broadcast force update to active tabs
         chrome.tabs.query({}, (tabs) => {
           tabs.forEach((tab) => {
             if (tab.id) {
               chrome.tabs.sendMessage(tab.id, {
                 type: "FORCE_APPLY_SETTINGS",
-                action: "updateBackground",
-                settings
+                action: "updateBackground"
               }).catch(() => {});
             }
           });

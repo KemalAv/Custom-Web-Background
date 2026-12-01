@@ -8,10 +8,16 @@
 
     const LIGHT_SETTINGS_KEYS = [
         'isEnabled', 'uiMode', 'extraTransparent', 'transparencyLevel',
-        'siteMode', 'specificSites', 'autoTextColor', 'animationsEnabled',
+        'siteMode', 'specificSites', 'excludedSites', 'autoTextColor', 'animationsEnabled',
         'mediaType', 'dimLevel', 'blurIntensity', 'dimColor',
         'autoDarkColor', 'autoLightColor', 'customDimColor',
-        'imageUrl', 'imageName', 'bakedImage', 'bakedImageDark', 'bakedImageLight'
+        'imageUrl', 'imageName', 'bakedImage', 'bakedImageDark', 'bakedImageLight',
+        'mediaStamp'
+    ];
+
+    const FRAME_SETTINGS_KEYS = [
+        'isEnabled', 'siteMode', 'specificSites', 'excludedSites', 'autoTextColor', 'transparencyLevel',
+        'dimLevel', 'dimColor', 'autoDarkColor', 'autoLightColor', 'customDimColor'
     ];
 
     let currentSettings = {};
@@ -26,22 +32,31 @@
     let lastLoadedLength = 0;
     let pageSpinner = null;
     let loadSessionId = 0;
-    let currentBlobUrl = null;
+    // Uploaded media is kept only as a Blob URL; the base64 text is never retained.
+    let localBlobUrl = null;
+    let localBlobKey = null;
+    let skipNextIntro = false;
+    let fetchSequence = 0;
+    let appliedSequence = 0;
     let lastRouteUrl = location.href;
     let hasAnimatedCurrentMedia = false;
     let hasAnimatedInitialLoad = false;
     let evaluatedElements = new WeakSet();
+    let surfacesChanged = false;
     const originalTextColors = new WeakMap();
 
     const scheduleIdle = window.requestIdleCallback
         ? (cb) => window.requestIdleCallback(cb, { timeout: 500 })
         : (cb) => setTimeout(cb, 32);
 
-    function setTextColor(el, color) {
+    function setTextColor(el, color, originalComputed) {
         if (!originalTextColors.has(el)) {
             originalTextColors.set(el, {
                 value: el.style.getPropertyValue('color'),
-                priority: el.style.getPropertyPriority('color')
+                priority: el.style.getPropertyPriority('color'),
+                computed: originalComputed || (() => {
+                    try { return getComputedStyle(el).color; } catch (e) { return ''; }
+                })()
             });
         }
         el.style.setProperty('color', color, 'important');
@@ -78,65 +93,135 @@
     }
 
     /**
-     * Fetch settings without pulling multi-megabyte raw `imageDataUrl` unless
-     * unbaked image/GIF fallback is actually needed.
+     * Empties the wallpaper <img>. Setting src = '' counts as a failed load and
+     * fires onerror, and the old onerror set src = '' again: an endless loop
+     * that pinned the CPU and grew memory until Chrome froze. Handlers are
+     * detached first and the attribute is removed instead.
+     */
+    function clearBgImage() {
+        if (!bgImage) return;
+        bgImage.onload = null;
+        bgImage.onerror = null;
+        if (bgImage.hasAttribute('src')) bgImage.removeAttribute('src');
+        bgImage.style.opacity = '0';
+    }
+
+    let blobReleaseTimer = null;
+    const BLOB_KEEP_MS = 5 * 60 * 1000;
+
+    function releaseLocalBlob() {
+        clearTimeout(blobReleaseTimer);
+        if (localBlobUrl && localBlobUrl.startsWith('blob:')) URL.revokeObjectURL(localBlobUrl);
+        localBlobUrl = null;
+        localBlobKey = null;
+    }
+
+    /**
+     * Fetch settings without pulling the multi-megabyte `imageDataUrl` unless
+     * this tab really has to build a new Blob URL for an uploaded image/GIF.
      */
     function fetchSettings(callback) {
         try {
             if (!chrome?.runtime?.id) return;
             if (!isTopFrame) {
-                chrome.storage.local.get(['isEnabled', 'siteMode', 'specificSites'], (settings) => {
+                chrome.storage.local.get(FRAME_SETTINGS_KEYS, (settings) => {
                     currentSettings = normalizeSettings(settings);
                     callback?.();
                 });
                 return;
             }
 
+            const sequence = ++fetchSequence;
             chrome.storage.local.get(LIGHT_SETTINGS_KEYS, (settings) => {
-                currentSettings = normalizeSettings(settings);
-                const hasBaked = Boolean(
-                    currentSettings.bakedImage ||
-                    currentSettings.bakedImageDark ||
-                    currentSettings.bakedImageLight
-                );
-                const isVideo = currentSettings.mediaType === 'video';
+                const next = normalizeSettings(settings);
+                const hasBaked = Boolean(next.bakedImage || next.bakedImageDark || next.bakedImageLight);
+                const isVideo = next.mediaType === 'video';
 
-                if (!isVideo && !hasBaked && !currentSettings.imageUrl) {
-                    chrome.storage.local.get(['imageDataUrl'], (rawRes) => {
-                        currentSettings.imageDataUrl = rawRes?.imageDataUrl || null;
-                        if (!currentSettings.imageUrl && !currentSettings.imageDataUrl) {
-                            currentSettings.imageUrl = currentSettings.imageName === 'Built-in background' ? 'icons/background.png' : '';
-                        }
-                        callback?.();
-                    });
-                } else {
-                    if (!isVideo && !hasBaked && !currentSettings.imageUrl) {
-                        currentSettings.imageUrl = currentSettings.imageName === 'Built-in background' ? 'icons/background.png' : '';
+                // Older versions stored the uploaded file inside imageUrl.
+                let inlineData = null;
+                if (next.imageUrl && next.imageUrl.startsWith('data:')) {
+                    inlineData = next.imageUrl;
+                    next.imageUrl = '';
+                    next.isLocalMedia = true;
+                } else if (!next.imageUrl && next.imageName !== 'Built-in background') {
+                    next.isLocalMedia = Boolean(next.mediaStamp || next.imageName);
+                }
+
+                const done = () => {
+                    if (!isVideo && !hasBaked && !next.imageUrl && !next.isLocalMedia) {
+                        next.imageUrl = next.imageName === 'Built-in background' ? 'icons/background.png' : '';
+                    }
+                    if (sequence >= appliedSequence) {
+                        appliedSequence = sequence;
+                        currentSettings = next;
                     }
                     callback?.();
+                };
+
+                // The video iframe loads video files itself.
+                if (isVideo || hasBaked || next.imageUrl || !next.isEnabled || !isSiteAllowed(next)) {
+                    done();
+                    return;
+                }
+
+                const key = next.mediaStamp || (inlineData ? `inline-${inlineData.length}-${inlineData.slice(-64)}` : 'stored');
+                if (localBlobUrl && localBlobKey === key) {
+                    done();
+                    return;
+                }
+                // Background tabs load the uploaded file only once they are viewed.
+                if (document.hidden) {
+                    skipNextIntro = !lastLoadedSrc;
+                    done();
+                    return;
+                }
+
+                const useData = (data) => {
+                    if (!data) {
+                        next.isLocalMedia = false;
+                        done();
+                        return;
+                    }
+                    next.isLocalMedia = true;
+                    if (localBlobUrl && localBlobKey === key) {
+                        done();
+                        return;
+                    }
+                    releaseLocalBlob();
+                    localBlobUrl = dataUrlToBlobUrl(data);
+                    localBlobKey = key;
+                    done();
+                };
+                if (inlineData) {
+                    useData(inlineData);
+                } else {
+                    chrome.storage.local.get(['imageDataUrl'], (rawRes) => {
+                        useData(rawRes?.imageDataUrl || null);
+                    });
                 }
             });
         } catch (e) { console.error(e); }
     }
 
-    function isSiteAllowed() {
-        const siteMode = currentSettings.siteMode || 'all';
-        if (siteMode === 'all') return true;
-        if (siteMode === 'specific') {
-            const list = currentSettings.specificSites || [];
-            if (!Array.isArray(list) || list.length === 0) return false;
-            const currentHost = window.location.hostname.toLowerCase();
-            return list.some(item => {
-                if (!item) return false;
-                let clean = item.trim().toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/i, '').split('/')[0].split(':')[0];
-                if (!clean) return false;
-                return currentHost === clean || currentHost.endsWith('.' + clean);
-            });
-        }
-        return true;
+    function hostInList(list) {
+        if (!Array.isArray(list) || list.length === 0) return false;
+        const currentHost = window.location.hostname.toLowerCase();
+        return list.some(item => {
+            if (!item) return false;
+            let clean = item.trim().toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/i, '').split('/')[0].split(':')[0];
+            if (!clean) return false;
+            return currentHost === clean || currentHost.endsWith('.' + clean);
+        });
     }
 
-    let cachedDataUrl = '';
+    function isSiteAllowed(settings = currentSettings) {
+        const siteMode = settings.siteMode || 'all';
+        if (siteMode === 'all') return true;
+        if (siteMode === 'specific') return hostInList(settings.specificSites || []);
+        // Every website except the listed ones.
+        if (siteMode === 'exclude') return !hostInList(settings.excludedSites || []);
+        return true;
+    }
 
     function dataUrlToBlobUrl(dataUrl) {
         if (!dataUrl || !dataUrl.startsWith('data:')) return dataUrl;
@@ -157,20 +242,6 @@
             console.error("Blob conversion failed:", e);
             return dataUrl;
         }
-    }
-
-    function getBlobUrl(dataUrl) {
-        if (!dataUrl || !dataUrl.startsWith('data:')) return dataUrl;
-        if (cachedDataUrl === dataUrl && currentBlobUrl) {
-            return currentBlobUrl;
-        }
-        if (currentBlobUrl) {
-            URL.revokeObjectURL(currentBlobUrl);
-            currentBlobUrl = null;
-        }
-        cachedDataUrl = dataUrl;
-        currentBlobUrl = dataUrlToBlobUrl(dataUrl);
-        return currentBlobUrl;
     }
 
     function debounce(func, wait) {
@@ -273,6 +344,14 @@
         return (0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.5;
     }
 
+    /** Free the canvas pixel buffer (width x height x 4 bytes). */
+    function releaseCanvas() {
+        if (bgCanvas && (bgCanvas.width || bgCanvas.height)) {
+            bgCanvas.width = 0;
+            bgCanvas.height = 0;
+        }
+    }
+
     /**
      * Clean image blur without any zoom or scale transform.
      */
@@ -280,6 +359,7 @@
         if (!bgCanvas || !imgEl) return;
         const blur = Math.max(0, Number(blurPx) || 0);
         if (blur === 0) {
+            releaseCanvas();
             bgCanvas.style.display = 'none';
             bgCanvas.style.opacity = '0';
             bgImage.style.display = 'block';
@@ -337,6 +417,7 @@
             bgImage.style.filter = 'none';
             bgImage.style.webkitFilter = 'none';
         } catch (e) {
+            releaseCanvas();
             bgCanvas.style.display = 'none';
             bgImage.style.display = 'block';
             bgImage.style.filter = blur > 0 ? `blur(${blur}px)` : 'none';
@@ -404,23 +485,6 @@
                 zIndex: 1,
             });
 
-            bgVideo = document.createElement('iframe');
-            Object.assign(bgVideo.style, {
-                position: 'absolute', inset: 0,
-                width: '100%', height: '100%',
-                opacity: 0,
-                transition: 'none',
-                border: 'none',
-                pointerEvents: 'none',
-                background: 'transparent',
-                transform: 'translateZ(0)',
-                backfaceVisibility: 'hidden',
-            });
-            bgVideo.style.contain = 'strict';
-            bgVideo.style.willChange = 'opacity';
-            bgVideo.allow = 'autoplay';
-            bgVideo.setAttribute('allowtransparency', 'true');
-
             bgOverlay = document.createElement('div');
             bgOverlay.id = 'universal-bg-overlay';
             Object.assign(bgOverlay.style, {
@@ -432,9 +496,8 @@
                 zIndex: 2,
             });
             bgImage.style.zIndex = 1;
-            bgVideo.style.zIndex = 1;
 
-            bgContainer.append(bgImage, bgCanvas, bgVideo, bgOverlay);
+            bgContainer.append(bgImage, bgCanvas, bgOverlay);
         }
 
         if (!root.contains(bgContainer)) {
@@ -448,6 +511,36 @@
         if (!root.contains(pageSpinner)) {
             root.appendChild(pageSpinner);
         }
+    }
+
+    /** The video iframe is a whole extra document, so it only exists in video mode. */
+    function ensureVideoFrame() {
+        if (bgVideo) return;
+        bgVideo = document.createElement('iframe');
+        Object.assign(bgVideo.style, {
+            position: 'absolute', inset: 0,
+            width: '100%', height: '100%',
+            opacity: 0,
+            transition: 'none',
+            border: 'none',
+            pointerEvents: 'none',
+            background: 'transparent',
+            transform: 'translateZ(0)',
+            backfaceVisibility: 'hidden',
+        });
+        bgVideo.style.contain = 'strict';
+        bgVideo.style.willChange = 'opacity';
+        bgVideo.style.zIndex = 1;
+        bgVideo.allow = 'autoplay';
+        bgVideo.setAttribute('allowtransparency', 'true');
+        bgContainer.insertBefore(bgVideo, bgOverlay);
+    }
+
+    function removeVideoFrame() {
+        if (!bgVideo) return;
+        bgVideo.onload = null;
+        bgVideo.remove();
+        bgVideo = null;
     }
 
     function initStyleTags() {
@@ -494,6 +587,8 @@
 
     function resetEffects(clearMedia = true) {
         evaluatedElements = new WeakSet();
+        resetTextColorState();
+        hasStyledText = false;
         if (styleTag) styleTag.textContent = '';
         const glassTag = document.getElementById(GLASS_STYLE_ID);
         if (glassTag) glassTag.textContent = '';
@@ -503,22 +598,22 @@
                 if (bgCanvas) {
                     bgCanvas.style.opacity = '0';
                     bgCanvas.style.display = 'none';
-                    const ctx = bgCanvas.getContext('2d');
-                    if (ctx) ctx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+                    releaseCanvas();
                 }
-                if (bgImage) { bgImage.src = ''; bgImage.style.opacity = '0'; }
-                if (bgVideo) { bgVideo.removeAttribute('src'); bgVideo.style.opacity = '0'; }
+                clearBgImage();
+                clearWallpaperSample();
+                removeVideoFrame();
                 lastLoadedSrc = '';
                 lastRequestedSrc = '';
                 lastRequestedType = '';
                 lastLoadedName = '';
                 lastLoadedLength = 0;
                 hasAnimatedCurrentMedia = false;
-                cachedDataUrl = '';
-                if (currentBlobUrl) {
-                    URL.revokeObjectURL(currentBlobUrl);
-                    currentBlobUrl = null;
-                }
+                // Kept for a while: turning the extension back on reuses the same
+                // file instead of building a new copy each time (each copy left a
+                // decoded picture behind and memory grew with every on/off).
+                clearTimeout(blobReleaseTimer);
+                blobReleaseTimer = setTimeout(releaseLocalBlob, BLOB_KEEP_MS);
             }
         }
         if (pageSpinner) pageSpinner.classList.remove('visible');
@@ -549,6 +644,41 @@
         '.toast', '.notification', '[data-radix-portal]', '[data-headlessui-portal]',
         '[data-tippy-root]', '[data-popover]', '[data-modal]'
     ].join(',');
+
+    /**
+     * Scaling a button turns it into the anchor for menus placed inside it, so
+     * those menus jump away from the pointer. Such buttons are not scaled.
+     */
+    const NO_SCALE_ATTR = 'data-cwb-noscale';
+    const SCALE_EXCLUDE = `:not([${NO_SCALE_ATTR}]):not([aria-expanded="true"]):not(:has(${MODAL_SELECTOR}, [role="menu"], [role="menuitem"], [popover]))`;
+    const SCALABLE_BUTTON = `:is(button, [role="button"])${SCALE_EXCLUDE}`;
+
+    function holdsFloatingChild(btn) {
+        let checked = 0;
+        for (const child of btn.getElementsByTagName('*')) {
+            if (++checked > 80) return true;
+            const position = getComputedStyle(child).position;
+            if (position === 'fixed') return true;
+            if (position === 'absolute' && child.offsetWidth > 100 && child.offsetHeight > 36) return true;
+        }
+        return false;
+    }
+
+    function guardButtonScale(event) {
+        if (!currentSettings.animationsEnabled) return;
+        const btn = event.target && event.target.closest ? event.target.closest('button, [role="button"]') : null;
+        if (!btn) return;
+        const check = () => {
+            const floating = holdsFloatingChild(btn);
+            if (floating !== btn.hasAttribute(NO_SCALE_ATTR)) {
+                if (floating) btn.setAttribute(NO_SCALE_ATTR, '');
+                else btn.removeAttribute(NO_SCALE_ATTR);
+            }
+        };
+        check();
+        // Menus are often inserted by the site's own hover handler, a moment later.
+        requestAnimationFrame(check);
+    }
 
     function isProtectedSurface(el) {
         if (el.closest('#' + BG_CONTAINER_ID) || el.closest('.universal-spinner')) return true;
@@ -620,6 +750,28 @@
         return false;
     }
 
+    function markSurface(el, value) {
+        if (el.getAttribute(SURFACE_ATTR) !== value) {
+            el.setAttribute(SURFACE_ATTR, value);
+            surfacesChanged = true;
+        }
+        if (el.hasAttribute(SAFE_ATTR)) {
+            el.removeAttribute(SAFE_ATTR);
+            surfacesChanged = true;
+        }
+    }
+
+    function markSafeSurface(el) {
+        if (el.hasAttribute(SURFACE_ATTR)) {
+            el.removeAttribute(SURFACE_ATTR);
+            surfacesChanged = true;
+        }
+        if (!el.hasAttribute(SAFE_ATTR)) {
+            el.setAttribute(SAFE_ATTR, '');
+            surfacesChanged = true;
+        }
+    }
+
     function tagSurfaces(root = document.body, incremental = false) {
         if (!root || !isTopFrame) return;
 
@@ -646,22 +798,19 @@
             count++;
 
             if (isProtectedSurface(el)) {
-                if (el.hasAttribute(SURFACE_ATTR)) el.removeAttribute(SURFACE_ATTR);
-                if (!el.hasAttribute(SAFE_ATTR)) el.setAttribute(SAFE_ATTR, '');
+                markSafeSurface(el);
                 continue;
             }
             const rect = el.getBoundingClientRect();
             const minW = isLvl3 ? 32 : 48;
             const minH = isLvl3 ? 20 : 28;
             if (rect.width < minW || rect.height < minH) {
-                if (el.hasAttribute(SURFACE_ATTR)) el.removeAttribute(SURFACE_ATTR);
-                if (!el.hasAttribute(SAFE_ATTR)) el.setAttribute(SAFE_ATTR, '');
+                markSafeSurface(el);
                 continue;
             }
             const css = getComputedStyle(el);
             if (/(?:url\(|(?:-webkit-)?image-set\()/i.test(css.backgroundImage)) {
-                if (el.hasAttribute(SURFACE_ATTR)) el.removeAttribute(SURFACE_ATTR);
-                if (!el.hasAttribute(SAFE_ATTR)) el.setAttribute(SAFE_ATTR, '');
+                markSafeSurface(el);
                 continue;
             }
             if (isForegroundLayer(el, css, rect)) {
@@ -669,12 +818,10 @@
                     `${el.id} ${typeof el.className === 'string' ? el.className : ''}`.toLowerCase()
                 );
                 if (isLvl3 && !isRealModal) {
-                    if (el.getAttribute(SURFACE_ATTR) !== 'clear') el.setAttribute(SURFACE_ATTR, 'clear');
-                    if (el.hasAttribute(SAFE_ATTR)) el.removeAttribute(SAFE_ATTR);
+                    markSurface(el, 'clear');
                     continue;
                 }
-                if (el.hasAttribute(SURFACE_ATTR)) el.removeAttribute(SURFACE_ATTR);
-                if (!el.hasAttribute(SAFE_ATTR)) el.setAttribute(SAFE_ATTR, '');
+                markSafeSurface(el);
                 continue;
             }
             const hasBackground = css.backgroundImage !== 'none' ||
@@ -684,25 +831,20 @@
             const isMainContainer = isMainPageContainer(el, rect) || isRootCanvasContainer(el, rect);
 
             if (isMainContainer) {
-                if (el.getAttribute(SURFACE_ATTR) !== 'clear') el.setAttribute(SURFACE_ATTR, 'clear');
-                if (el.hasAttribute(SAFE_ATTR)) el.removeAttribute(SAFE_ATTR);
+                markSurface(el, 'clear');
             } else if (isGlassPanel(el, rect)) {
                 if (isLvl3 && !isNavigationSurface(el)) {
-                    if (el.getAttribute(SURFACE_ATTR) !== 'clear') el.setAttribute(SURFACE_ATTR, 'clear');
-                    if (el.hasAttribute(SAFE_ATTR)) el.removeAttribute(SAFE_ATTR);
+                    markSurface(el, 'clear');
                 } else {
                     const surface = shouldBlurSurface(el, rect, css) ? 'frosted' : 'glass';
-                    if (el.getAttribute(SURFACE_ATTR) !== surface) el.setAttribute(SURFACE_ATTR, surface);
-                    if (el.hasAttribute(SAFE_ATTR)) el.removeAttribute(SAFE_ATTR);
+                    markSurface(el, surface);
                 }
             } else {
                 const bigEnough = rect.width >= 320 && rect.height >= 140;
                 if ((isLvl2 && bigEnough) || isLvl3) {
-                    if (el.getAttribute(SURFACE_ATTR) !== 'clear') el.setAttribute(SURFACE_ATTR, 'clear');
-                    if (el.hasAttribute(SAFE_ATTR)) el.removeAttribute(SAFE_ATTR);
+                    markSurface(el, 'clear');
                 } else {
-                    if (el.hasAttribute(SURFACE_ATTR)) el.removeAttribute(SURFACE_ATTR);
-                    if (!el.hasAttribute(SAFE_ATTR)) el.setAttribute(SAFE_ATTR, '');
+                    markSafeSurface(el);
                 }
             }
         }
@@ -718,60 +860,340 @@
         return saturation < 0.28;
     }
 
-    function getEffectiveBackgroundColor(el) {
-        let current = el;
-        while (current && current !== document.body) {
-            try {
-                if (current.getAttribute(SURFACE_ATTR) === 'clear' && !current.hasAttribute(SAFE_ATTR)) {
-                    current = current.parentElement;
-                    continue;
-                }
-                const style = getComputedStyle(current);
-                const bg = style.backgroundColor;
-                if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
-                    const rgba = bg.match(/[\d.]+/g)?.map(Number);
-                    if (rgba && (rgba.length < 4 || rgba[3] > 0.5)) {
-                        return rgba;
-                    }
-                }
-            } catch (e) { }
-            current = current.parentElement;
-        }
-        return null;
+    /** ==================== TEXT COLOR CORRECTION ==================== */
+    function parseRgba(value) {
+        if (!value) return null;
+        const parts = value.match(/[\d.]+/g);
+        if (!parts || parts.length < 3) return null;
+        const alpha = parts.length > 3 ? Number(parts[3]) : 1;
+        if (!(alpha > 0.004)) return null;
+        return [Number(parts[0]), Number(parts[1]), Number(parts[2]), alpha];
     }
 
-    function applyTextColorCorrection() {
-        if (!currentSettings.autoTextColor) {
-            const colored = document.querySelectorAll('[data-glass-color]');
-            if (colored.length > 0) colored.forEach(restoreTextColor);
-            return;
+    function srgbChannel(value) {
+        const c = value / 255;
+        return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    function luminanceOf(rgb) {
+        return 0.2126 * srgbChannel(rgb[0]) + 0.7152 * srgbChannel(rgb[1]) + 0.0722 * srgbChannel(rgb[2]);
+    }
+
+    function contrastOf(lumA, lumB) {
+        const hi = Math.max(lumA, lumB);
+        const lo = Math.min(lumA, lumB);
+        return (hi + 0.05) / (lo + 0.05);
+    }
+
+    function rgbToHsl(rgb) {
+        const r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
+        const max = Math.max(r, g, b), min = Math.min(r, g, b);
+        const l = (max + min) / 2;
+        const d = max - min;
+        if (d === 0) return [0, 0, l];
+        const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+        let h;
+        if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+        else if (max === g) h = ((b - r) / d + 2) / 6;
+        else h = ((r - g) / d + 4) / 6;
+        return [h, s, l];
+    }
+
+    function hslToRgb(h, s, l) {
+        if (s === 0) {
+            const v = Math.round(l * 255);
+            return [v, v, v];
+        }
+        const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+        const p = 2 * l - q;
+        const channel = (t) => {
+            if (t < 0) t += 1;
+            if (t > 1) t -= 1;
+            if (t < 1 / 6) return p + (q - p) * 6 * t;
+            if (t < 1 / 2) return q;
+            if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+            return p;
+        };
+        return [Math.round(channel(h + 1 / 3) * 255), Math.round(channel(h) * 255), Math.round(channel(h - 1 / 3) * 255)];
+    }
+
+    /**
+     * Average colour of the wallpaper, so text sitting straight on the wallpaper
+     * is judged against what is really behind it. Reading pixels of a wallpaper
+     * loaded from another origin is not allowed, and then the dim colour is used.
+     */
+    let wallpaperSample = null;
+    let wallpaperSampleSrc = '';
+
+    function clearWallpaperSample() {
+        wallpaperSample = null;
+        wallpaperSampleSrc = '';
+    }
+
+    /** Measured once per wallpaper, and only while the text option is on. */
+    function ensureWallpaperSample() {
+        const src = (bgImage && bgImage.complete && bgImage.naturalWidth) ? bgImage.src : '';
+        if (src === wallpaperSampleSrc) return;
+        wallpaperSampleSrc = src;
+        wallpaperSample = null;
+        if (!src) return;
+        try {
+            const grid = 32;
+            const probe = document.createElement('canvas');
+            probe.width = grid;
+            probe.height = grid;
+            // Plain point sampling: a smooth downscale of a large photo is slow.
+            const ctx = probe.getContext('2d');
+            if (!ctx) return;
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(bgImage, 0, 0, grid, grid);
+            const data = ctx.getImageData(0, 0, grid, grid).data;
+            let r = 0, g = 0, b = 0, n = 0;
+            for (let i = 0; i < data.length; i += 4) {
+                if (data[i + 3] < 10) continue;
+                r += data[i]; g += data[i + 1]; b += data[i + 2]; n++;
+            }
+            if (n > 0) wallpaperSample = [r / n, g / n, b / n];
+        } catch (e) {
+            wallpaperSample = null;
+        }
+    }
+
+    /** Colour the user actually sees where the page is fully see-through. */
+    function getWallpaperBaseRgb() {
+        const dim = getDimColorRgb();
+        if (!wallpaperSample) return dim;
+        const alpha = Math.max(0, Math.min(1, parseFloat(currentSettings.dimLevel ?? 0.75)));
+        if (alpha >= 0.995) return dim;
+        return [0, 1, 2].map(i => dim[i] * alpha + wallpaperSample[i] * (1 - alpha));
+    }
+
+    const TEXT_SKIP_TAGS = new Set([
+        'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'LINK', 'BASE',
+        'SVG', 'CANVAS', 'IFRAME', 'OBJECT', 'EMBED', 'VIDEO', 'AUDIO', 'IMG', 'PICTURE',
+        'SOURCE', 'TRACK', 'MAP', 'AREA', 'BR', 'HR', 'INPUT', 'TEXTAREA', 'SELECT', 'DATALIST'
+    ]);
+
+    function hasOwnText(el) {
+        for (let node = el.firstChild; node; node = node.nextSibling) {
+            if (node.nodeType === 3 && node.nodeValue && /\S/.test(node.nodeValue)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Every element that prints text of its own, including links, buttons and
+     * labels, and including elements inside open shadow roots.
+     */
+    function walkTextElements(visit) {
+        const root = document.body || document.documentElement;
+        if (!root) return;
+        const queue = [root];
+        for (let i = 0; i < queue.length; i++) {
+            const el = queue[i];
+            if (el.shadowRoot) {
+                for (let c = el.shadowRoot.firstElementChild; c; c = c.nextElementSibling) {
+                    if (!TEXT_SKIP_TAGS.has(c.tagName)) queue.push(c);
+                }
+            }
+            for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+                if (TEXT_SKIP_TAGS.has(c.tagName)) continue;
+                if (c.id === BG_CONTAINER_ID) continue;
+                if (c.classList && c.classList.contains('universal-spinner')) continue;
+                queue.push(c);
+            }
+            if (hasOwnText(el) && visit(el) === false) return;
+        }
+    }
+
+    /**
+     * Colour that ends up behind the text: every see-through layer above the
+     * element is blended, down to the wallpaper itself. Returns null when a
+     * background image sits behind the text, because its colour is unknown.
+     */
+    function backdropRgb(el, cache) {
+        const layers = [];
+        let opaqueFound = false;
+        let current = el;
+        while (current && current.nodeType === 1) {
+            let info = cache.get(current);
+            if (info === undefined) {
+                info = { bg: null, blocked: false };
+                try {
+                    const css = getComputedStyle(current);
+                    info.blocked = css.backgroundImage !== 'none';
+                    info.bg = parseRgba(css.backgroundColor);
+                } catch (e) { }
+                cache.set(current, info);
+            }
+            if (info.blocked) return null;
+            if (info.bg) {
+                layers.push(info.bg);
+                if (info.bg[3] >= 0.995) { opaqueFound = true; break; }
+            }
+            const parent = current.parentElement;
+            if (parent) { current = parent; continue; }
+            const rootNode = current.getRootNode ? current.getRootNode() : null;
+            current = rootNode && rootNode.host ? rootNode.host : null;
         }
 
-        const lightTextOnWallpaper = isDimColorDark();
-        const candidates = document.querySelectorAll('p, h1, h2, h3, h4, h5, h6, span, li, dt, dd, td, th');
-        let processed = 0;
-        for (let i = 0; i < candidates.length && processed < 600; i++) {
-            const el = candidates[i];
+        let out = opaqueFound ? null : getWallpaperBaseRgb().slice();
+        for (let i = layers.length - 1; i >= 0; i--) {
+            const layer = layers[i];
+            const alpha = layer[3];
+            if (!out || alpha >= 0.995) {
+                out = [layer[0], layer[1], layer[2]];
+                continue;
+            }
+            out = [0, 1, 2].map(k => layer[k] * alpha + out[k] * (1 - alpha));
+        }
+        return out || getWallpaperBaseRgb();
+    }
+
+    const MIN_CONTRAST = 4.5;
+
+    /**
+     * Grey text always flips to plain white or black, so no grey is left dim.
+     * Coloured text keeps its own colour and is only lightened or darkened
+     * until it is readable, and text that is already readable is left alone.
+     */
+    function pickReadableColor(srcRgb, bgRgb) {
+        const bgLum = luminanceOf(bgRgb);
+        const preferLight = contrastOf(1, bgLum) >= contrastOf(0, bgLum);
+
+        if (isNeutralColor(srcRgb)) {
+            const want = preferLight ? 255 : 0;
+            // Already as light or as dark as it can get: nothing to change.
+            if (Math.abs(srcRgb[0] - want) <= 24 &&
+                Math.abs(srcRgb[1] - want) <= 24 &&
+                Math.abs(srcRgb[2] - want) <= 24) return null;
+            return preferLight ? 'white' : 'black';
+        }
+
+        if (contrastOf(luminanceOf(srcRgb), bgLum) >= MIN_CONTRAST) return null;
+
+        const [h, sat, startL] = rgbToHsl(srcRgb);
+        for (let step = 1; step <= 20; step++) {
+            const l = preferLight
+                ? Math.min(1, startL + step * 0.05)
+                : Math.max(0, startL - step * 0.05);
+            const candidate = hslToRgb(h, sat, l);
+            if (contrastOf(luminanceOf(candidate), bgLum) >= MIN_CONTRAST) {
+                return `rgb(${candidate[0]}, ${candidate[1]}, ${candidate[2]})`;
+            }
+            if (l <= 0 || l >= 1) break;
+        }
+        return preferLight ? 'white' : 'black';
+    }
+
+    const TEXT_CHUNK = 250;
+    const TEXT_MIN_CHUNK = 60;
+    let textEpoch = 0;
+    let styledText = new WeakMap();
+    let textContextKey = '';
+    let hasStyledText = false;
+    let textSweepPending = false;
+
+    function resetTextColorState() {
+        styledText = new WeakMap();
+        textEpoch++;
+    }
+
+    function currentTextContextKey() {
+        const dim = getDimColorRgb();
+        return [
+            currentSettings.autoTextColor ? 1 : 0,
+            currentSettings.transparencyLevel,
+            currentSettings.dimLevel,
+            dim.join(','),
+            wallpaperSample ? wallpaperSample.join(',') : ''
+        ].join('|');
+    }
+
+    function restoreAllTextColors() {
+        walkTextElements((el) => {
+            if (el.hasAttribute('data-glass-color')) restoreTextColor(el);
+            return true;
+        });
+        hasStyledText = false;
+    }
+
+    /**
+     * Runs over the whole page in idle-time chunks, so every piece of text is
+     * reached without ever blocking the page.
+     */
+    function applyTextColorCorrection(deadline) {
+        if (currentSettings.autoTextColor) ensureWallpaperSample();
+        const key = currentTextContextKey();
+        if (key !== textContextKey) {
+            textContextKey = key;
+            textEpoch++;
+        }
+        if (surfacesChanged) {
+            surfacesChanged = false;
+            textEpoch++;
+        }
+
+        if (!currentSettings.autoTextColor) {
+            if (hasStyledText) restoreAllTextColors();
+            return;
+        }
+        // No point recolouring a page nobody is looking at.
+        if (document.hidden) {
+            textSweepPending = true;
+            return;
+        }
+        textSweepPending = false;
+
+        const epoch = textEpoch;
+        const cache = new Map();
+        const pending = [];
+        let budget = TEXT_CHUNK;
+        let truncated = false;
+        // Hand the main thread back as soon as the browser needs it again.
+        const canCheckTime = Boolean(deadline && typeof deadline.timeRemaining === 'function');
+
+        // Read pass first, so no element is measured against a colour we just set.
+        walkTextElements((el) => {
+            const seen = styledText.get(el);
+            if (seen && seen.epoch === epoch) return true;
+            if (budget <= 0 ||
+                (canCheckTime && budget <= TEXT_CHUNK - TEXT_MIN_CHUNK && deadline.timeRemaining() < 6)) {
+                truncated = true;
+                return false;
+            }
+            budget--;
+            let target = null;
             try {
-                if (el.matches(CONTROL_SELECTOR) ||
-                    el.closest('button, a, label, [role="button"]')) {
-                    if (el.hasAttribute('data-glass-color')) restoreTextColor(el);
-                    continue;
+                const css = getComputedStyle(el);
+                const stored = originalTextColors.get(el);
+                const source = parseRgba(stored && stored.computed ? stored.computed : css.color);
+                if (source) {
+                    const backdrop = backdropRgb(el, cache);
+                    if (backdrop) target = pickReadableColor(source, backdrop);
                 }
-                if (el.children.length === 0 && !el.textContent.trim()) continue;
-                processed++;
-                const rgb = getComputedStyle(el).color.match(/\d+/g)?.slice(0, 3).map(Number);
-                if (!rgb || rgb.length !== 3 || !isNeutralColor(rgb)) continue;
+            } catch (e) { }
+            styledText.set(el, { epoch, target });
+            pending.push([el, target, (originalTextColors.get(el) || {}).computed]);
+            return true;
+        });
 
-                const bg = getEffectiveBackgroundColor(el);
-                const hasPanel = bg && (bg.length < 4 || bg[3] > 0.5);
+        for (let i = 0; i < pending.length; i++) {
+            const [el, target] = pending[i];
+            if (target) {
+                if (el.getAttribute('data-glass-color') !== target) {
+                    setTextColor(el, target, pending[i][2]);
+                }
+                hasStyledText = true;
+            } else if (el.hasAttribute('data-glass-color')) {
+                restoreTextColor(el);
+            }
+        }
 
-                const panelLuminance = hasPanel
-                    ? (0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]) / 255 : null;
-                const target = (hasPanel ? panelLuminance < 0.54 : lightTextOnWallpaper)
-                    ? 'white' : 'black';
-                if (el.getAttribute('data-glass-color') !== target) setTextColor(el, target);
-            } catch { }
+        if (truncated) {
+            scheduleIdle((nextDeadline) => {
+                if (textEpoch === epoch && currentSettings.autoTextColor) applyTextColorCorrection(nextDeadline);
+            });
         }
     }
 
@@ -858,18 +1280,20 @@
                 ${currentSettings.animationsEnabled ? `
                 button, [role="button"] { 
                     transition: scale 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.15), box-shadow 0.22s ease !important; 
-                    transform-origin: center center !important;
+                    transform-origin: center center;
                 }
-                button:hover, [role="button"]:hover { 
+                ${SCALABLE_BUTTON}:hover { 
                     scale: 1.03 !important; 
                     box-shadow: 0 6px 16px rgba(0,0,0,0.18) !important;
                 }
-                button:active, [role="button"]:active { 
+                ${SCALABLE_BUTTON}:active { 
                     scale: 0.97 !important; 
                 }
                 ${MODAL_SELECTOR} {
-                    animation: webPopupEntrance 0.45s cubic-bezier(0.16, 1, 0.3, 1) both !important;
-                    transform-origin: center center !important;
+                    /* backwards: nothing is held after the animation ends, so the
+                       site can hide its popups again and nothing stays layered on top */
+                    animation: webPopupEntrance 0.45s cubic-bezier(0.16, 1, 0.3, 1) backwards !important;
+                    transform-origin: center center;
                 }
                 @keyframes webPopupEntrance {
                     0% {
@@ -917,12 +1341,11 @@
 
         const preBakedSrc = getPreBakedSource();
         const isVideoMedia = (currentSettings.mediaType === 'video') ||
-            /\.mp4(\?|$)/i.test(currentSettings.imageUrl || '') ||
-            (currentSettings.imageDataUrl && currentSettings.imageDataUrl.startsWith('data:video/'));
+            /\.mp4(\?|$)/i.test(currentSettings.imageUrl || '');
 
         const isBuiltIn = currentSettings.imageName === 'Built-in background' || currentSettings.imageUrl === 'icons/background.png';
         const rawSrc = currentSettings.imageUrl ||
-            currentSettings.imageDataUrl ||
+            (currentSettings.isLocalMedia ? localBlobUrl : '') ||
             (preBakedSrc ? '__prebaked__' : (isVideoMedia ? '__video__' : (isBuiltIn ? 'icons/background.png' : '')));
         const imgSrc = rawSrc === 'icons/background.png'
             ? chrome.runtime.getURL('icons/background.png') : rawSrc;
@@ -942,20 +1365,33 @@
             bgOverlay.style.backgroundColor = `rgba(${dimR},${dimG},${dimB},${dimAlpha})`;
         }
 
+        // Uploaded image not loaded yet because this tab is still in the background.
+        if (!imgSrc && currentSettings.isLocalMedia && document.hidden) return;
+
         if (!imgSrc) {
-            if (bgCanvas) { bgCanvas.style.display = 'none'; bgCanvas.style.opacity = '0'; }
-            if (bgImage) { bgImage.src = ''; bgImage.style.opacity = '0'; }
-            if (bgVideo) { bgVideo.removeAttribute('src'); bgVideo.style.opacity = '0'; }
+            if (bgCanvas) { bgCanvas.style.display = 'none'; bgCanvas.style.opacity = '0'; releaseCanvas(); }
+            clearBgImage();
+            clearWallpaperSample();
+            removeVideoFrame();
             lastLoadedSrc = '';
             lastRequestedSrc = '';
             return;
         }
 
         if (isVideoMedia) {
-            if (bgCanvas) bgCanvas.style.display = 'none';
-            if (bgImage) bgImage.style.opacity = '0';
-            const videoKey = `${currentSettings.imageUrl || ''}|${currentSettings.imageName || ''}|video`;
-            const hasChanged = videoKey !== lastRequestedSrc || currentSettings.mediaType !== lastRequestedType;
+            if (bgCanvas) { bgCanvas.style.display = 'none'; releaseCanvas(); }
+            if (bgImage) {
+                bgImage.style.opacity = '0';
+                // Drop the previous still image so its decoded pixels can be freed.
+                if (bgImage.hasAttribute('src')) {
+                    bgImage.onload = bgImage.onerror = null;
+                    bgImage.removeAttribute('src');
+                    releaseLocalBlob();
+                }
+            }
+            ensureVideoFrame();
+            const videoKey = `${currentSettings.imageUrl || ''}|${currentSettings.imageName || ''}|${currentSettings.mediaStamp || ''}|video`;
+            const hasChanged = videoKey !== lastRequestedSrc || currentSettings.mediaType !== lastRequestedType || !bgVideo.src;
 
             if (hasChanged) {
                 lastRequestedSrc = videoKey;
@@ -998,12 +1434,9 @@
             }
         } else {
             // === IMAGE / GIF MODE ===
-            if (bgVideo) {
-                bgVideo.style.opacity = '0';
-                if (bgVideo.hasAttribute('src')) bgVideo.removeAttribute('src');
-            }
+            removeVideoFrame();
 
-            const activeSrc = preBakedSrc || getBlobUrl(imgSrc);
+            const activeSrc = preBakedSrc || imgSrc;
             const hasImageChanged = activeSrc !== lastLoadedSrc ||
                 imgSrc !== lastRequestedSrc ||
                 currentSettings.mediaType !== lastRequestedType ||
@@ -1027,10 +1460,14 @@
                     if (blurAmount > 0) {
                         renderCanvasBlur(bgImage, blurAmount);
                     } else {
-                        if (bgCanvas) bgCanvas.style.display = 'none';
+                        if (bgCanvas) { bgCanvas.style.display = 'none'; releaseCanvas(); }
                         bgImage.style.display = 'block';
                         bgImage.style.filter = 'none';
                         bgImage.style.webkitFilter = 'none';
+                    }
+                    if (skipNextIntro) {
+                        skipNextIntro = false;
+                        hasAnimatedCurrentMedia = true;
                     }
                     if (!hasAnimatedCurrentMedia) {
                         hasAnimatedCurrentMedia = true;
@@ -1039,7 +1476,8 @@
                 };
 
                 bgImage.onerror = () => {
-                    bgImage.src = '';
+                    clearWallpaperSample();
+                    clearBgImage();
                     bgImage.style.opacity = '0';
                     if (bgCanvas) bgCanvas.style.display = 'none';
                     lastLoadedSrc = '';
@@ -1052,7 +1490,7 @@
                 if (blurAmount > 0) {
                     renderCanvasBlur(bgImage, blurAmount);
                 } else {
-                    if (bgCanvas) bgCanvas.style.display = 'none';
+                    if (bgCanvas) { bgCanvas.style.display = 'none'; releaseCanvas(); }
                     bgImage.style.display = 'block';
                     bgImage.style.opacity = '1';
                     bgImage.style.filter = 'none';
@@ -1076,14 +1514,15 @@
 
         applyGlassStep();
         updateMediaLayer(forceReset);
-        applyTextColorCorrection();
 
         // Run surface tagging incrementally in idle to keep UI thread 100% fluid without layout thrashing
-        scheduleIdle(() => {
+        scheduleIdle((deadline) => {
             if (currentSettings.isEnabled && isSiteAllowed()) {
                 tagSurfaces(document.body, true);
                 applyGlassStep();
-                applyTextColorCorrection();
+                // Separate slot: measuring the page and recolouring it in one go
+                // would add up to a single long task.
+                scheduleIdle((textDeadline) => applyTextColorCorrection(textDeadline));
             }
         });
     }
@@ -1136,11 +1575,13 @@
     /** ==================== OBSERVER ==================== */
     const debouncedApply = debounce(() => {
         if (!currentSettings.isEnabled || !isSiteAllowed()) return;
-        scheduleIdle(() => {
+        scheduleIdle((deadline) => {
             if (!currentSettings.isEnabled || !isSiteAllowed()) return;
             tagSurfaces(document.body, true);
             applyGlassStep();
-            applyTextColorCorrection();
+            // Separate slot: measuring the page and recolouring it in one go
+            // would add up to a single long task.
+            scheduleIdle((textDeadline) => applyTextColorCorrection(textDeadline));
         });
     }, 400);
 
@@ -1148,7 +1589,7 @@
         if (!currentSettings.isEnabled || !isSiteAllowed()) return;
         updateBackgroundOnly();
         applyGlassStep();
-        applyTextColorCorrection();
+        scheduleIdle((deadline) => applyTextColorCorrection(deadline));
     }, 200);
 
     function observeDOM() {
@@ -1240,12 +1681,19 @@
                         const iframeStyle = document.getElementById('universal-bg-iframe');
                         if (iframeStyle) iframeStyle.textContent = '';
                     }
+                    scheduleIdle((deadline) => applyTextColorCorrection(deadline));
                 });
             };
             applyIframe();
-            if (chrome?.storage?.onChanged) {
-                chrome.storage.onChanged.addListener(() => applyIframe());
+            if (document.readyState === 'loading') {
+                window.addEventListener('DOMContentLoaded', applyIframe, { once: true });
             }
+            window.addEventListener('load', () => setTimeout(applyIframe, 100), { once: true });
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden && textSweepPending) scheduleIdle((deadline) => applyTextColorCorrection(deadline));
+            });
+            // No storage.onChanged here: it would copy the uploaded file into every frame.
+            // The popup and welcome page broadcast FORCE_APPLY_SETTINGS instead.
             if (chrome?.runtime?.onMessage) {
                 chrome.runtime.onMessage.addListener((message) => {
                     if (message?.type === 'FORCE_APPLY_SETTINGS') applyIframe();
@@ -1255,35 +1703,12 @@
         }
 
         // Langsung terapkan perubahan seketika (real-time) tanpa delay dan tanpa reload
-        const handleApplySettings = debounce((newSettings) => {
-            if (newSettings) {
-                currentSettings = normalizeSettings(Object.assign({}, currentSettings, newSettings));
-                if (newSettings.imageUrl && !newSettings.imageUrl.startsWith('data:')) {
-                    delete currentSettings.imageDataUrl;
-                }
-            }
-            apply(false);
-        }, 16);
-
-        if (chrome?.storage?.onChanged) {
-            chrome.storage.onChanged.addListener((changes, area) => {
-                if (area && area !== 'local') return;
-                fetchSettings((latest) => {
-                    handleApplySettings(latest);
-                });
-            });
-        }
+        const handleApplySettings = debounce(() => apply(false), 16);
 
         if (chrome?.runtime?.onMessage) {
             chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 if (message?.type === 'FORCE_APPLY_SETTINGS') {
-                    if (message.settings) {
-                        handleApplySettings(message.settings);
-                    } else {
-                        fetchSettings((latest) => {
-                            handleApplySettings(latest);
-                        });
-                    }
+                    fetchSettings(handleApplySettings);
                     sendResponse?.({ status: 'ok' });
                 }
             });
@@ -1297,7 +1722,10 @@
                 } catch (e) { }
             }
             if (!isHidden) {
-                fetchSettings(() => updateBackgroundOnly());
+                fetchSettings(() => {
+                    updateBackgroundOnly();
+                    scheduleIdle((deadline) => applyTextColorCorrection(deadline));
+                });
             }
         });
 
@@ -1311,10 +1739,12 @@
         };
         const refreshDomEffects = () => {
             if (currentSettings.isEnabled && isSiteAllowed()) {
-                scheduleIdle(() => {
+                scheduleIdle((deadline) => {
                     tagSurfaces(document.body, true);
                     applyGlassStep();
-                    applyTextColorCorrection();
+                    // Separate slot: measuring the page and recolouring it in one go
+                    // would add up to a single long task.
+                    scheduleIdle((textDeadline) => applyTextColorCorrection(textDeadline));
                 });
             }
         };
@@ -1332,6 +1762,7 @@
 
         observeDOM();
         startPersistencePulse();
+        document.addEventListener('pointerover', guardButtonScale, { capture: true, passive: true });
 
         ['pushState', 'replaceState'].forEach(fn => {
             const orig = history[fn];
